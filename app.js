@@ -16,10 +16,10 @@
   // =================== STATE ===================
   var state = {
     currentScreen: 'home',
-    screenHistory: [],
     game: null,
     match: null,
-    snapshot: null,
+    undoStack: [],
+    undoAfterMove: false,
     aiBusy: false,
     animating: false,
     settings: null,  // loaded from localStorage on init
@@ -35,7 +35,7 @@
     document.documentElement.style.setProperty('--board-scale', Math.min(1, (width - 16) / 584));
     if (width < 600 && height > width) appScale = Math.min(1, (width - 16) / 584);
   }
-  function cancelFlow() { flowEpoch++; deferred = []; state.animating = false; }
+  function cancelFlow() { flowEpoch++; deferred = []; state.animating = false; state.undoAfterMove = false; }
   function later(fn, ms) {
     var epoch = flowEpoch;
     setTimeout(function () {
@@ -47,10 +47,10 @@
   function pauseGame() {
     if (!state.game || state.currentScreen !== 'game') return;
     saveGame();
-    navigateTo('pause', { addToHistory: false });
+    navigateTo('pause');
   }
   function resumeGame() {
-    navigateTo('game', { addToHistory: false });
+    navigateTo('game');
     renderGame();
     var waiting = deferred.splice(0);
     waiting.forEach(function (fn) { later(fn, 40); });
@@ -772,7 +772,7 @@
     var showDouble = canOfferDouble(g, COLOR_W) && !state.aiBusy && !ourOfferPending;
     setBtn(dbl, showDouble, showDouble, false);
 
-    var canUndo = human && !state.animating && state.snapshot && g.phase !== 'need-roll' && !g.winner && !g.cubeOffer;
+    var canUndo = human && !state.animating && state.undoStack.length > 0 && g.phase !== 'need-roll' && !g.winner && !g.cubeOffer;
     setBtn(undo, !!canUndo, !!canUndo, false);
 
     var stuck = human && !state.animating && g.phase === 'need-move'
@@ -1100,32 +1100,55 @@
     });
   }
 
-  function navigateTo(id, opts) {
-    opts = opts || {};
-    if (opts.addToHistory !== false && state.currentScreen) {
-      state.screenHistory.push(state.currentScreen);
-    }
+  function navigateTo(id) {
     Object.keys(screens).forEach(function (k) { screens[k].classList.add('hidden'); });
     if (screens[id]) {
       screens[id].classList.remove('hidden');
       state.currentScreen = id;
+      syncBackEntry();
       if (id === 'home') updateHomeButtons();
       if (id === 'match-setup') syncSetupChips();
       setTimeout(function () { focusFirstActionable(); }, 50);
     }
   }
 
+  // Display Back traverses browser history. Keep one entry while the app
+  // can go back. The app determines which step to reverse each time.
+  // Removing our entry after an on-screen return must not pop another step.
+  var releasingBack = false;
+  function syncBackEntry() {
+    if (releasingBack || !window.history || !history.pushState) return;
+    var inside = state.currentScreen !== 'home';
+    var ours = history.state && history.state.displayBack === 'backgammon';
+    if (inside && !ours) history.pushState({ displayBack: 'backgammon' }, '');
+    if (!inside && ours) {
+      releasingBack = true;
+      history.back();
+    }
+  }
+
+  function onDisplayBack(event) {
+    var forward = event.state && event.state.displayBack === 'backgammon';
+    if (!releasingBack && !forward && (state.currentScreen !== 'home')) navigateBack();
+    releasingBack = false;
+    syncBackEntry();
+  }
+
   function navigateBack() {
+    if (state.currentScreen === 'home') return;
+    if (state.currentScreen === 'help') { navigateTo(helpReturn); return; }
     if (state.currentScreen === 'game' && state.game && !state.game.winner) {
-      if (state.game.selected !== null && !state.aiBusy) deselect(); else pauseGame();
+      var g = state.game;
+      if (g.turn === COLOR_W && !state.aiBusy && !g.cubeOffer) {
+        if (state.animating) { state.undoAfterMove = true; return; }
+        if (g.selected !== null) { deselect(); return; }
+        if (state.undoStack.length) { handleUndo(); return; }
+      }
+      pauseGame();
       return;
     }
-    if (state.currentScreen === 'help') { navigateTo(helpReturn, { addToHistory: false }); return; }
-    if (state.currentScreen === 'pause') { resumeGame(); return; }
-    if (state.currentScreen === 'match-setup') { navigateTo('home', { addToHistory: false }); return; }
-    if (state.screenHistory.length > 0) {
-      navigateTo(state.screenHistory.pop(), { addToHistory: false });
-    }
+    // Back from pause saves and leaves the table. Resume is an explicit action.
+    handleAction('home');
   }
 
   // =================== FOCUS ===================
@@ -1394,19 +1417,19 @@
   function startNewGame() {
     cancelFlow();
     // "New game" — go to match-setup so user can pick length.
-    state.snapshot = null;
+    state.undoStack = [];
     state.aiBusy = false;
-    navigateTo('match-setup', { addToHistory: false });
+    navigateTo('match-setup');
   }
 
   function startMatch(length) {
     cancelFlow();
     state.match = newMatchState(length, state.settings && state.settings.difficulty);
     state.game = newGameState();
-    state.snapshot = null;
+    state.undoStack = [];
     state.aiBusy = false;
     saveGame();
-    navigateTo('game', { addToHistory: false });
+    navigateTo('game');
     renderGame();
     later(focusFirstActionable, 80);
   }
@@ -1435,10 +1458,10 @@
       state.game.crawford = true;
       state.match.crawfordPlayed = true;
     }
-    state.snapshot = null;
+    state.undoStack = [];
     state.aiBusy = false;
     saveGame();
-    navigateTo('game', { addToHistory: false });
+    navigateTo('game');
     renderGame();
     later(focusFirstActionable, 80);
   }
@@ -1449,10 +1472,10 @@
     cancelFlow();
     state.game = saved.game;
     state.match = saved.match;
-    state.snapshot = null;
+    state.undoStack = [];
     state.aiBusy = false;
     if (state.game.winner) { showResult(); return; }
-    navigateTo('game', { addToHistory: state.currentScreen === 'home' });
+    navigateTo('game');
     if (gameWinner(state.game)) { onGameEnd(gameWinner(state.game)); return; }
     if (state.game.cubeOffer && state.game.cubeOffer.by === COLOR_W) {
       state.aiBusy = true; later(aiRespondToDouble, 500);
@@ -1505,7 +1528,7 @@
       if (g.turn === COLOR_B) { state.aiBusy = true; later(playAiMoves, 800); }
       showToast(g.turn === COLOR_W ? 'Your ivory die is higher — you start' : 'The jade die is higher — computer starts');
     }
-    state.snapshot = null;
+    state.undoStack = [];
     saveGame();
     renderGame();
     if (allLegalMoves(g).length === 0) {
@@ -1540,14 +1563,17 @@
     move = allLegalMoves(g).find(function(m) { return m.from === move.from && m.to === move.to && m.die === move.die; });
     if (!move) return;
     var epoch = flowEpoch;
-    state.snapshot = deepClone(g);
+    state.undoStack.push(deepClone(g));
     state.animating = true;
     // animateAndApplyMove handles: makeMove, playSound, clear selection,
     // renderGame, then the visual animation. Resolves when animation is done.
     animateAndApplyMove(g, move).then(function () {
       if (flowEpoch !== epoch || state.game !== g) return;
       state.animating = false;
+      var undo = state.undoAfterMove;
+      state.undoAfterMove = false;
       var w = gameWinner(g);
+      if (undo && !w) { handleUndo(); return; }
       if (w) {
         onGameEnd(w);
         return;
@@ -1590,11 +1616,10 @@
   }
 
   function handleUndo() {
-    if (!state.snapshot || state.aiBusy || state.animating) return;
-    state.game = state.snapshot;
+    if (!state.undoStack.length || state.aiBusy || state.animating || state.game.winner) return;
+    state.game = state.undoStack.pop();
     state.game.selected = null;
     state.game.legalDests = [];
-    state.snapshot = null;
     saveGame();
     renderGame();
     later(focusFirstActionable, 30);
@@ -1610,7 +1635,7 @@
     g.legalDests = [];
     g.turn = COLOR_B;
     g.phase = 'need-roll';
-    state.snapshot = null;
+    state.undoStack = [];
     state.aiBusy = true;
     saveGame();
     renderGame();
@@ -1764,7 +1789,7 @@
     g.turn = COLOR_W;
     g.phase = g.winner ? 'gameover' : 'need-roll';
     state.aiBusy = false;
-    state.snapshot = null;
+    state.undoStack = [];
     saveGame();
     renderGame();
     later(focusFirstActionable, 30);
@@ -1776,6 +1801,7 @@
     // Compute multiplier BEFORE marking winner (depends on board state).
     var multiplier = dropped ? 1 : gameWinMultiplier(g, winnerColor);
     var points = g.cube.value * multiplier;
+    state.undoStack = [];
     g.winner = winnerColor;
     g.lastMultiplier = multiplier;
     g.lastPoints = points;
@@ -1806,12 +1832,12 @@
     document.getElementById('winner-emblem').textContent = '♕';
     document.getElementById('winner-title').textContent = g.winner === COLOR_W ? 'You win this round' : 'Computer wins this round';
     document.getElementById('winner-sub').textContent = '+' + g.lastPoints + ' points · Match ' + state.match.scoreW + ' – ' + state.match.scoreB;
-    navigateTo('gameover', { addToHistory: false });
+    navigateTo('gameover');
   }
 
   var helpPages = [
     '<h2>Move your ivory checkers home</h2><p>Roll one die each to start. The higher die plays first, using both numbers. On later turns, roll two dice.</p><p>Follow the numbers from 24 down to 1. Bring all 15 ivory checkers into points 1–6, then bear them off.</p>',
-    '<h2>Choose a checker, then its landing</h2><p>Use arrows or your band’s D-pad to focus a control. Pinch / Enter activates it. You can also tap the board.</p><p>The ◆ marks your selected checker. Outlined landings show the die they use. Cancel changes your choice. Undo is available until you End Turn.</p>',
+    '<h2>Choose a checker, then its landing</h2><p>Use the D-pad to focus and pinch to choose.</p><p>The ◆ marks your selected checker. Outlined landings show the die they use. Back cancels a selection or undoes one move before End Turn. Back again to pause, then return home.</p>',
     '<h2>Hits, dice &amp; match points</h2><p>A lone enemy checker can be hit. Checkers on the bar must enter first. Use both dice when possible; if only one fits, use the higher. Doubles give four moves.</p><p>A gammon scores 2×, backgammon 3×. Declining a double loses the old cube value. The first one-point-away round has no doubling (Crawford).</p>'
   ];
   function renderHelp() {
@@ -1856,14 +1882,13 @@
       case 'pause': pauseGame(); break;
       case 'resume': resumeGame(); break;
       case 'cancel': deselect(); break;
-      case 'help': helpReturn = state.currentScreen; helpPage = 0; renderHelp(); navigateTo('help', { addToHistory: false }); break;
+      case 'help': helpReturn = state.currentScreen; helpPage = 0; renderHelp(); navigateTo('help'); break;
       case 'help-prev': helpPage = (helpPage + helpPages.length - 1) % helpPages.length; renderHelp(); break;
       case 'help-next': helpPage = (helpPage + 1) % helpPages.length; renderHelp(); break;
-      case 'help-close': navigateTo(helpReturn, { addToHistory: false }); break;
+      case 'help-close': navigateTo(helpReturn); break;
       case 'home':
         saveGame(); cancelFlow();
-        state.screenHistory = [];
-        navigateTo('home', { addToHistory: false });
+        navigateTo('home');
         break;
       case 'back': navigateBack(); break;
       case 'roll': handleRoll(); break;
@@ -1877,6 +1902,7 @@
   }
 
   function setupEvents() {
+    window.addEventListener('popstate', onDisplayBack);
     document.addEventListener('click', function (e) {
       if (!screens[state.currentScreen].contains(e.target)) return;
       // Setup chips (difficulty / sound).
@@ -1934,7 +1960,7 @@
     state.settings = loadSettings();
     setupEvents();
     window.addEventListener('pagehide', saveGame);
-    navigateTo('home', { addToHistory: false });
+    navigateTo('home');
   }
 
   window.render_game_to_text = function () {
@@ -1948,7 +1974,7 @@
   if (location.hostname === '127.0.0.1' && new URLSearchParams(location.search).has('test')) {
     window.__bg = { state:state, newGame:newGameState, newMatch:newMatchState, legal:allLegalMoves, raw:rawLegalMoves, move:makeMove, multiplier:gameWinMultiplier, canDouble:canOfferDouble,
       load:loadSavedGame, save:saveGame, result:onGameEnd, nextRound:startNextGameInMatch, start:startMatch, action:handleAction,
-      set:function(g,m) { cancelFlow(); state.game=g; state.match=m||newMatchState(7); state.aiBusy=false; state.snapshot=null; navigateTo('game',{addToHistory:false}); renderGame(); }, render:renderGame };
+      set:function(g,m) { cancelFlow(); state.game=g; state.match=m||newMatchState(7); state.aiBusy=false; state.undoStack=[]; navigateTo('game'); renderGame(); }, render:renderGame };
   }
 
   if (document.readyState === 'loading') {

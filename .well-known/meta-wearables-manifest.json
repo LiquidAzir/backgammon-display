@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "name": "Backgammon",
+  "description": "Roll the dice and play a backgammon match.",
+  "appearance": {
+    "theme_color": "#704133",
+    "icon": {
+      "src": "../display-icon.png",
+      "type": "monochrome"
+    }
+  }
+}
